@@ -145,3 +145,7 @@ set -gx PATH $PATH /Users/a5huynh/.lmstudio/bin
 
 # The next line updates PATH for the Google Cloud SDK.
 if [ -f '/Users/a5huynh/google-cloud-sdk/path.fish.inc' ]; . '/Users/a5huynh/google-cloud-sdk/path.fish.inc'; end
+
+if status is-interactive; and type -q atuin
+    atuin init fish | source
+end
