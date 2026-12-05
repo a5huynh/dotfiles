@@ -73,6 +73,24 @@ function formatElapsed(ms: number): string {
 	return `${minutes}m${seconds.toString().padStart(2, "0")}s`;
 }
 
+interface PullRequest {
+	number: number;
+	state: string;
+	isDraft: boolean;
+}
+
+const PR_RECHECK_MS = 60_000;
+
+function parsePullRequest(stdout: string): PullRequest | undefined {
+	try {
+		const data = JSON.parse(stdout) as Partial<PullRequest>;
+		if (typeof data.number !== "number") return undefined;
+		return { number: data.number, state: String(data.state ?? "OPEN"), isDraft: data.isDraft === true };
+	} catch {
+		return undefined;
+	}
+}
+
 class EmptyFooter implements Component {
 	render(): string[] {
 		return [];
@@ -141,6 +159,48 @@ export default function (pi: ExtensionAPI) {
 
 		let branch: string | undefined;
 		let dirty = false;
+		let pr: PullRequest | undefined;
+		let prBranch: string | undefined;
+		let prCheckedAt = 0;
+		let prInFlight = false;
+
+		// gh hits the network, so it runs apart from the git refresh and is throttled:
+		// always on a branch change, otherwise at most once a minute (catches a PR
+		// opened mid-session). A failed lookup keeps the last answer; only gh saying
+		// there is no PR clears it.
+		const refreshPullRequest = async () => {
+			const forBranch = branch;
+			if (!forBranch) {
+				pr = undefined;
+				prBranch = undefined;
+				return;
+			}
+			const branchChanged = forBranch !== prBranch;
+			if (prInFlight || (!branchChanged && Date.now() - prCheckedAt < PR_RECHECK_MS)) return;
+			if (branchChanged) pr = undefined;
+			prInFlight = true;
+			try {
+				const result = await pi
+					.exec("gh", ["pr", "view", forBranch, "--json", "number,state,isDraft"], {
+						cwd: sessionCwd,
+						timeout: 10_000,
+					})
+					.catch(() => undefined);
+				if (!isCurrent() || forBranch !== branch || !result) return;
+				if (result.code === 0) {
+					pr = parsePullRequest(result.stdout);
+				} else if (/no pull requests found/i.test(result.stderr ?? "")) {
+					pr = undefined;
+				} else {
+					return;
+				}
+				prBranch = forBranch;
+				prCheckedAt = Date.now();
+				activeTui?.requestRender();
+			} finally {
+				prInFlight = false;
+			}
+		};
 
 		const refreshBranch = async () => {
 			if (!isCurrent()) return;
@@ -157,6 +217,7 @@ export default function (pi: ExtensionAPI) {
 				if (!isCurrent()) return;
 				dirty = (status?.stdout.trim().length ?? 0) > 0;
 				activeTui?.requestRender();
+				void refreshPullRequest().catch(() => {});
 			} catch {
 				// a background refresh must never reject into an unhandled crash
 			}
@@ -212,10 +273,19 @@ export default function (pi: ExtensionAPI) {
 						: "";
 					const topRight = "";
 					const bottomLeft = thm.fg("accent", ` ${model} · ${formatThinking(thinking)} `);
-					const bottomRight = thm.fg(
-						"text",
-						` ${formatContext(ctx)} · ${formatCwd(sessionCwd)}${branch ? ` (${branch}${dirty ? " ●" : ""})` : ""} `,
-					);
+					const prColor =
+						pr?.state === "MERGED"
+							? "accent"
+							: pr?.state === "CLOSED"
+								? "error"
+								: pr?.isDraft
+									? "muted"
+									: "success";
+					const prText = pr && prBranch === branch ? ` ${thm.fg(prColor, `#${pr.number}`)}` : "";
+					const text = (s: string) => thm.fg("text", s);
+					const bottomRight = branch
+						? `${text(` ${formatContext(ctx)} · ${formatCwd(sessionCwd)} (${branch}${dirty ? " ●" : ""}`)}${prText}${text(") ")}`
+						: text(` ${formatContext(ctx)} · ${formatCwd(sessionCwd)} `);
 					const borderColor = (text: string) => this.borderColor(text);
 
 					const top = fitBorder(topLeft, topRight, width, borderColor);
