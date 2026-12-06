@@ -56,9 +56,127 @@ function formatContext(ctx: ExtensionContext): string {
 	const usage = ctx.getContextUsage();
 	const contextWindow = usage?.contextWindow ?? ctx.model?.contextWindow;
 	if (!contextWindow || !usage || usage.percent === null) {
-		return "ctx ?";
+		return "?%";
 	}
-	return `ctx ${Math.round(usage.percent)}%/${(contextWindow / 1000).toFixed(0)}k`;
+	return `${Math.round(usage.percent)}%/${(contextWindow / 1000).toFixed(0)}k`;
+}
+
+type ThemeColor = "error" | "thinkingHigh" | "warning" | "text";
+
+// From oh-my-pi: a level starts at its percent or its token count, whichever comes first, so a
+// 1M window warns at 150k used rather than 500k — quality degrades long before the window is full.
+const CONTEXT_LEVELS: readonly { color: ThemeColor; percent: number; tokens: number }[] = [
+	{ color: "error", percent: 90, tokens: 500_000 },
+	{ color: "thinkingHigh", percent: 70, tokens: 270_000 },
+	{ color: "warning", percent: 50, tokens: 150_000 },
+];
+
+export function contextColor(percent: number | null, contextWindow: number): ThemeColor {
+	if (percent === null || !Number.isFinite(percent) || percent <= 0) return "text";
+	for (const level of CONTEXT_LEVELS) {
+		const start = contextWindow > 0 ? Math.min(level.percent, (level.tokens / contextWindow) * 100) : level.percent;
+		if (percent >= start) return level.color;
+	}
+	return "text";
+}
+
+export interface GitCounts {
+	unstaged: number;
+	staged: number;
+	untracked: number;
+}
+
+export function parsePorcelain(stdout: string): GitCounts {
+	const counts: GitCounts = { unstaged: 0, staged: 0, untracked: 0 };
+	for (const line of stdout.split("\n")) {
+		if (line.length < 2) continue;
+		const x = line[0];
+		const y = line[1];
+		if (x === "?" && y === "?") {
+			counts.untracked++;
+			continue;
+		}
+		if (x !== " ") counts.staged++;
+		if (y !== " ") counts.unstaged++;
+	}
+	return counts;
+}
+
+export type CacheState =
+	| { state: "warm"; expiresAt: number }
+	| { state: "cold"; reason: "expired" | "model changed" | "thinking changed" | "compacted" };
+
+interface BranchEntry {
+	type: string;
+	timestamp?: string;
+	kind?: string;
+	provider?: string;
+	model?: string;
+	usage?: { cacheRead?: number; cacheWrite?: number };
+	message?: { role?: string; provider?: string; model?: string; usage?: { cacheRead?: number; cacheWrite?: number } };
+}
+
+/**
+ * The prompt cache as of `now`, from the session branch: the newest request that read or wrote the
+ * cache (an assistant message, or a refresh by pi's own cache warmer, logged as a `cache_warm` usage
+ * entry) plus the model's TTL. A model/thinking change or compaction after that request means the next
+ * one re-sends the prefix. Null when nothing was cached or the model has no known TTL.
+ */
+export function cacheState(
+	branch: readonly BranchEntry[],
+	model: { provider?: string; id?: string; promptCache?: { short?: number; long?: number } } | undefined,
+	now: number,
+	retention: "short" | "long" = process.env.PI_CACHE_RETENTION === "long" ? "long" : "short",
+): CacheState | null {
+	const ttlSeconds = model?.promptCache?.[retention];
+	if (!ttlSeconds) return null;
+	let changed: "model changed" | "thinking changed" | "compacted" | undefined;
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry.type === "model_change") changed ??= "model changed";
+		else if (entry.type === "thinking_level_change") changed ??= "thinking changed";
+		else if (entry.type === "compaction") changed ??= "compacted";
+		const request =
+			entry.type === "message" && entry.message?.role === "assistant"
+				? { usage: entry.message.usage, provider: entry.message.provider, model: entry.message.model }
+				: entry.type === "usage" && entry.kind === "cache_warm"
+					? { usage: entry.usage, provider: entry.provider, model: entry.model }
+					: undefined;
+		if (!request || !((request.usage?.cacheRead ?? 0) + (request.usage?.cacheWrite ?? 0) > 0)) continue;
+		if (changed) return { state: "cold", reason: changed };
+		if (request.model !== model?.id || (request.provider && request.provider !== model?.provider)) {
+			return { state: "cold", reason: "model changed" };
+		}
+		const at = Date.parse(entry.timestamp ?? "");
+		if (!Number.isFinite(at)) return null;
+		const expiresAt = at + ttlSeconds * 1000;
+		return expiresAt > now ? { state: "warm", expiresAt } : { state: "cold", reason: "expired" };
+	}
+	return null;
+}
+
+export function formatRemaining(ms: number): string {
+	const minutes = Math.max(1, Math.ceil(ms / 60_000));
+	if (minutes < 60) return `${minutes}m`;
+	const rest = minutes % 60;
+	return rest ? `${Math.floor(minutes / 60)}h${rest.toString().padStart(2, "0")}m` : `${Math.floor(minutes / 60)}h`;
+}
+
+const DROP_ORDER = ["cwd", "counts", "pr"] as const;
+
+/**
+ * Render with the fewest segments dropped that fits `maxWidth`, dropping in `order`. Whole segments go
+ * before anything is cut mid-word; if even the minimum overflows, fitBorder truncates what is left.
+ */
+export function fitSegments(render: (dropped: ReadonlySet<string>) => string, order: readonly string[], maxWidth: number): string {
+	const dropped = new Set<string>();
+	let text = render(dropped);
+	for (const segment of order) {
+		if (visibleWidth(text) <= maxWidth) break;
+		dropped.add(segment);
+		text = render(dropped);
+	}
+	return text;
 }
 
 function formatThinking(level: string): string {
@@ -108,6 +226,25 @@ export default function (pi: ExtensionAPI) {
 	let sessionGeneration = 0;
 	const spinnerFrames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 	let suggestion: string | null = null;
+	let cache: CacheState | null = null;
+	let cacheTimer: ReturnType<typeof setInterval> | undefined;
+
+	// Recomputed from the branch on events and on a tick rather than per render: the spinner renders
+	// every 80ms, and the tick is what notices a refresh by pi's cache warmer, which fires no event.
+	const computeCache = (ctx: ExtensionContext) => {
+		try {
+			cache = cacheState(ctx.sessionManager.getBranch() as BranchEntry[], ctx.model, Date.now());
+		} catch {
+			// a stale ctx after session replacement; the next session recomputes
+		}
+		activeTui?.requestRender();
+	};
+	// The change entries land as the event fires, so read the branch a tick later.
+	const computeCacheSoon = (_event: unknown, ctx: ExtensionContext) => void setTimeout(() => computeCache(ctx), 0);
+	pi.on("message_end", computeCacheSoon);
+	pi.on("session_compact", computeCacheSoon);
+	pi.on("model_select", computeCacheSoon);
+	pi.on("thinking_level_select", computeCacheSoon);
 
 	pi.events.on(SUGGESTION_CHANNEL, (data) => {
 		const text = (data as { text?: unknown } | undefined)?.text;
@@ -142,6 +279,9 @@ export default function (pi: ExtensionAPI) {
 	pi.on("session_shutdown", () => {
 		sessionGeneration++;
 		stopSpinner();
+		if (cacheTimer) clearInterval(cacheTimer);
+		cacheTimer = undefined;
+		cache = null;
 		activeTui = undefined;
 	});
 
@@ -157,8 +297,15 @@ export default function (pi: ExtensionAPI) {
 		const sessionCwd = ctx.cwd;
 		const isCurrent = () => generation === sessionGeneration;
 
+		computeCache(ctx);
+		if (cacheTimer) clearInterval(cacheTimer);
+		cacheTimer = setInterval(() => {
+			if (isCurrent()) computeCache(ctx);
+		}, 15_000);
+		cacheTimer.unref?.();
+
 		let branch: string | undefined;
-		let dirty = false;
+		let counts: GitCounts = { unstaged: 0, staged: 0, untracked: 0 };
 		let pr: PullRequest | undefined;
 		let prBranch: string | undefined;
 		let prCheckedAt = 0;
@@ -215,7 +362,7 @@ export default function (pi: ExtensionAPI) {
 					.exec("git", ["status", "--porcelain"], { cwd: sessionCwd })
 					.catch(() => undefined);
 				if (!isCurrent()) return;
-				dirty = (status?.stdout.trim().length ?? 0) > 0;
+				counts = parsePorcelain(status?.stdout ?? "");
 				activeTui?.requestRender();
 				void refreshPullRequest().catch(() => {});
 			} catch {
@@ -271,7 +418,11 @@ export default function (pi: ExtensionAPI) {
 					const topLeft = isWorking
 						? thm.fg("accent", ` ${spinnerFrames[spinnerIndex]} ${formatElapsed(Date.now() - workStart)} `)
 						: "";
-					const topRight = "";
+					const topRight = !cache
+						? ""
+						: cache.state === "warm" && cache.expiresAt > Date.now()
+							? thm.fg("muted", ` cache ${formatRemaining(cache.expiresAt - Date.now())} `)
+							: thm.fg("warning", ` cache cold (${cache.state === "cold" ? cache.reason : "expired"}) `);
 					const bottomLeft = thm.fg("accent", ` ${model} · ${formatThinking(thinking)} `);
 					const prColor =
 						pr?.state === "MERGED"
@@ -281,11 +432,35 @@ export default function (pi: ExtensionAPI) {
 								: pr?.isDraft
 									? "muted"
 									: "success";
-					const prText = pr && prBranch === branch ? ` ${thm.fg(prColor, `#${pr.number}`)}` : "";
 					const text = (s: string) => thm.fg("text", s);
-					const bottomRight = branch
-						? `${text(` ${formatContext(ctx)} · ${formatCwd(sessionCwd)} (${branch}${dirty ? " ●" : ""}`)}${prText}${text(") ")}`
-						: text(` ${formatContext(ctx)} · ${formatCwd(sessionCwd)} `);
+					const usage = ctx.getContextUsage();
+					const contextText = thm.fg(
+						contextColor(usage?.percent ?? null, usage?.contextWindow ?? ctx.model?.contextWindow ?? 0),
+						formatContext(ctx),
+					);
+					const countText = [
+						counts.unstaged ? thm.fg("warning", `*${counts.unstaged}`) : "",
+						counts.staged ? thm.fg("success", `+${counts.staged}`) : "",
+						counts.untracked ? thm.fg("muted", `?${counts.untracked}`) : "",
+					]
+						.filter(Boolean)
+						.join(" ");
+					const prText = pr && prBranch === branch ? thm.fg(prColor, `#${pr.number}`) : "";
+					// Context and branch are pinned; the rest drop, in DROP_ORDER, before anything is cut mid-word.
+					const renderRight = (dropped: ReadonlySet<string>) => {
+						const parts = [` ${contextText}`];
+						if (!dropped.has("cwd")) parts.push(text(formatCwd(sessionCwd)));
+						let head = parts.join(text(" · "));
+						if (branch) {
+							const inner = [text(branch)];
+							if (countText && !dropped.has("counts")) inner.push(countText);
+							if (prText && !dropped.has("pr")) inner.push(prText);
+							head += `${dropped.has("cwd") ? text(" · ") : text(" ")}${text("(")}${inner.join(" ")}${text(")")}`;
+						}
+						return `${head} `;
+					};
+					const rightRoom = width - 2 - visibleWidth(bottomLeft) - 3;
+					const bottomRight = fitSegments(renderRight, DROP_ORDER, rightRoom);
 					const borderColor = (text: string) => this.borderColor(text);
 
 					const top = fitBorder(topLeft, topRight, width, borderColor);
