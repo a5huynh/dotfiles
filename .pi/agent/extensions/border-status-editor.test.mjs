@@ -41,6 +41,10 @@ const BUILT = join(SANDBOX, "border-status-editor.ts");
 writeFileSync(BUILT, readFileSync(join(import.meta.dirname, "border-status-editor.ts")));
 
 delete process.env.PI_CACHE_RETENTION;
+// Link support is detected from the environment and cached on first use; pin a terminal that has it.
+process.env.TERM_PROGRAM = "rex";
+delete process.env.TMUX;
+if (process.env.TERM?.startsWith("screen") || process.env.TERM?.startsWith("tmux")) process.env.TERM = "xterm-256color";
 const { createJiti } = await import(join(dep("jiti"), "lib", "jiti.mjs"));
 const mod = await createJiti(import.meta.url, { fsCache: false, moduleCache: false }).import(BUILT);
 const { contextColor, parsePorcelain, cacheState, formatRemaining, fitSegments } = mod;
@@ -170,16 +174,20 @@ const CODES = { text: 37, accent: 36, warning: 33, success: 32, muted: 90, dim: 
 const NAMES = Object.fromEntries(Object.entries(CODES).map(([k, v]) => [String(v), k]));
 const theme = { fg: (c, s) => `\x1b[${CODES[c] ?? 39}m${s}\x1b[39m`, bold: (s) => s };
 const tags = (s) => s.replace(/\x1b\[(\d+)m/g, (_, n) => (n === "39" ? "</>" : `<${NAMES[n] ?? n}>`));
-const strip = (s) => s.replace(/\x1b\[\d+m/g, "");
+const strip = (s) => s.replace(/\x1b\[\d+m/g, "").replace(/\x1b\]8;;[^\x1b]*\x1b\\/g, "");
+const OSC8_OPEN = "\x1b]8;;";
 
-async function host({ porcelain = " M a\n M b\nA  c\n?? d\n", branch: entries = [], percent = 10 } = {}) {
+const PR_URL = "https://github.com/a5huynh/dotfiles/pull/57";
+const GH_PR = JSON.stringify({ number: 57, state: "OPEN", isDraft: false, url: PR_URL });
+
+async function host({ porcelain = " M a\n M b\nA  c\n?? d\n", branch: entries = [], percent = 10, gh = GH_PR } = {}) {
 	const handlers = new Map();
 	const pi = {
 		on: (e, h) => handlers.set(e, [...(handlers.get(e) ?? []), h]),
 		events: { on() {} },
 		getThinkingLevel: () => "high",
 		exec: async (cmd, args) => {
-			if (cmd === "gh") return { code: 0, stdout: '{"number":57,"state":"OPEN","isDraft":false}', stderr: "" };
+			if (cmd === "gh") return { code: 0, stdout: gh, stderr: "" };
 			if (args[0] === "branch") return { code: 0, stdout: "feat/x\n", stderr: "" };
 			return { code: 0, stdout: porcelain, stderr: "" };
 		},
@@ -215,6 +223,30 @@ await test("bottom border: colored context, file counts and PR beside the branch
 	assert.match(bottom, /<warning>\*2<\/> <success>\+1<\/> <muted>\?1<\/>/);
 	assert.match(bottom, /<success>#57<\/>/);
 	assert.match(strip(lines.at(-1)), /60%\/200k · ~\/work\/repo \(feat\/x \*2 \+1 \?1 #57\) ─$/);
+	shutdown();
+});
+
+await test("the PR number is an OSC 8 link to the PR, closed right after the label", async () => {
+	const { editor, shutdown } = await host();
+	const bottom = editor.render(160).at(-1);
+	assert.ok(bottom.includes(`\x1b]8;;${PR_URL}\x1b\\\x1b[32m#57\x1b[39m\x1b]8;;\x1b\\`), JSON.stringify(bottom));
+	shutdown();
+});
+
+await test("a URL that could break out of the escape is not linked", async () => {
+	for (const url of ["javascript:alert(1)", `${PR_URL}\x07\x1b]0;pwned`, `${PR_URL} x`, "http://example.com"]) {
+		const { editor, shutdown } = await host({ gh: JSON.stringify({ number: 57, state: "OPEN", isDraft: false, url }) });
+		const bottom = editor.render(160).at(-1);
+		assert.ok(!bottom.includes(OSC8_OPEN), `linked ${JSON.stringify(url)}`);
+		assert.match(strip(bottom), /#57\)/);
+		shutdown();
+	}
+});
+
+await test("the link adds no width: borders fill the line exactly", async () => {
+	const { editor, shutdown } = await host();
+	const { visibleWidth } = await import(join(dep("@earendil-works/pi-tui"), "dist", "index.js"));
+	for (const w of [160, 66, 58, 52]) assert.equal(visibleWidth(editor.render(w).at(-1)), w, `width ${w}`);
 	shutdown();
 });
 

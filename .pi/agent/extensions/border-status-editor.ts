@@ -5,7 +5,7 @@ import {
 	type KeybindingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { Component, EditorTheme, TUI } from "@earendil-works/pi-tui";
-import { matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { getCapabilities, hyperlink, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 // Published by next-prompt.ts; duplicated rather than imported so neither extension loads the other.
 const SUGGESTION_CHANNEL = "next-prompt:suggestion";
@@ -195,7 +195,11 @@ interface PullRequest {
 	number: number;
 	state: string;
 	isDraft: boolean;
+	url?: string;
 }
+
+// The URL is written inside an OSC 8 sequence, so anything that could end it early is refused.
+const SAFE_URL = /^https:\/\/[^\s\x00-\x1f\x7f-\x9f]+$/;
 
 const PR_RECHECK_MS = 60_000;
 
@@ -203,7 +207,12 @@ function parsePullRequest(stdout: string): PullRequest | undefined {
 	try {
 		const data = JSON.parse(stdout) as Partial<PullRequest>;
 		if (typeof data.number !== "number") return undefined;
-		return { number: data.number, state: String(data.state ?? "OPEN"), isDraft: data.isDraft === true };
+		return {
+			number: data.number,
+			state: String(data.state ?? "OPEN"),
+			isDraft: data.isDraft === true,
+			url: typeof data.url === "string" && SAFE_URL.test(data.url) ? data.url : undefined,
+		};
 	} catch {
 		return undefined;
 	}
@@ -328,7 +337,7 @@ export default function (pi: ExtensionAPI) {
 			prInFlight = true;
 			try {
 				const result = await pi
-					.exec("gh", ["pr", "view", forBranch, "--json", "number,state,isDraft"], {
+					.exec("gh", ["pr", "view", forBranch, "--json", "number,state,isDraft,url"], {
 						cwd: sessionCwd,
 						timeout: 10_000,
 					})
@@ -445,7 +454,13 @@ export default function (pi: ExtensionAPI) {
 					]
 						.filter(Boolean)
 						.join(" ");
-					const prText = pr && prBranch === branch ? thm.fg(prColor, `#${pr.number}`) : "";
+					const prLabel = pr ? thm.fg(prColor, `#${pr.number}`) : "";
+					const prText =
+						pr && prBranch === branch
+							? pr.url && getCapabilities().hyperlinks
+								? hyperlink(prLabel, pr.url)
+								: prLabel
+							: "";
 					// Context and branch are pinned; the rest drop, in DROP_ORDER, before anything is cut mid-word.
 					const renderRight = (dropped: ReadonlySet<string>) => {
 						const parts = [` ${contextText}`];
