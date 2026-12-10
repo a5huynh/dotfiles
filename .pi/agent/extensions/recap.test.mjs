@@ -5,7 +5,7 @@
  *   node .pi/agent/extensions/recap.test.mjs
  *
  * Same shape as todo-md.test.mjs and session-title.test.mjs — the extension is
- * transpiled with the esbuild that ships inside pi and imported into a sandbox
+ * loaded through pi's own jiti (as pi loads extensions) from a sandbox
  * whose `node_modules` symlinks pi's own packages, so the real `Markdown`,
  * `Box` and `DynamicBorder` are exercised and the card's own rendered lines are
  * assertable. Two things are faked rather than symlinked:
@@ -23,26 +23,39 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 
 // ------------------------------------------------------------- sandbox ----
 
-/** pi's package dir, found through the `pi` on PATH rather than a hardcoded prefix. */
+/**
+ * pi's package dir, found through the `pi` on PATH rather than a hardcoded prefix.
+ * A managed install puts a shell wrapper there (`~/.pi/agent/bin/pi`) that execs
+ * `install/releases/<current-version>/node_modules/.bin/pi`, so follow it.
+ */
 function findPiDir() {
-	const bin = realpathSync(execFileSync("sh", ["-c", "command -v pi"], { encoding: "utf8" }).trim());
+	let bin = realpathSync(execFileSync("sh", ["-c", "command -v pi"], { encoding: "utf8" }).trim());
+	const current = join(dirname(dirname(bin)), "install", "current-version");
+	if (existsSync(current)) {
+		const version = readFileSync(current, "utf8").trim();
+		bin = realpathSync(join(dirname(current), "releases", version, "node_modules", ".bin", "pi"));
+	}
 	const dir = dirname(dirname(dirname(bin))); // dist/bundle/cli.js -> package root
 	assert.ok(existsSync(join(dir, "package.json")), `pi package not found at ${dir}`);
 	return dir;
 }
 
 const PI_DIR = findPiDir();
+/** A dependency of pi's, nested under its package or hoisted beside it. */
+const dep = (name) =>
+	[join(PI_DIR, "node_modules", name), join(dirname(dirname(PI_DIR)), name)].find((p) => existsSync(p)) ??
+	assert.fail(`${name} not found beside pi at ${PI_DIR}`);
 const SANDBOX = mkdtempSync(join(tmpdir(), "recap-test-"));
 const SCOPE = join(SANDBOX, "node_modules", "@earendil-works");
 
 mkdirSync(SCOPE, { recursive: true });
-symlinkSync(join(PI_DIR, "node_modules", "@earendil-works", "pi-tui"), join(SCOPE, "pi-tui"));
+symlinkSync(dep("@earendil-works/pi-tui"), join(SCOPE, "pi-tui"));
 symlinkSync(PI_DIR, join(SCOPE, "pi-coding-agent"));
 
 // Stub provider package: `complete` records its call and answers from `state`.
@@ -61,8 +74,9 @@ writeFileSync(join(AI, "index.mjs"), "export const uuidv7 = () => '00000000-0000
 writeFileSync(
 	join(AI, "compat.mjs"),
 	[
-		"export const calls = [];",
-		"export const state = { reply: '', during: null };",
+		// On globalThis: jiti may load its own copy of this module, and the test must see its calls.
+		"export const calls = (globalThis.__recapStub ??= { calls: [], state: { reply: '', during: null } }).calls;",
+		"export const state = globalThis.__recapStub.state;",
 		"export async function complete(model, request, options) {",
 		"  calls.push({ model, request, options });",
 		"  if (state.during) await state.during(options);",
@@ -72,20 +86,18 @@ writeFileSync(
 	].join("\n"),
 );
 
-const BUILT = join(SANDBOX, "recap.mjs");
-execFileSync(join(PI_DIR, "node_modules", ".bin", "esbuild"), [
-	join(import.meta.dirname, "recap.ts"),
-	"--format=esm",
-	"--platform=node",
-	"--target=node22",
-	`--outfile=${BUILT}`,
-	"--log-level=error",
-]);
+// Loaded the way pi loads it: through pi's own jiti. Copied into the sandbox so
+// its imports resolve against the sandbox `node_modules` (and so the stub pi-ai).
+const BUILT = join(SANDBOX, "recap.ts");
+writeFileSync(BUILT, readFileSync(join(import.meta.dirname, "recap.ts")));
 
 // Read per call by the extension, but set before the import regardless.
 process.env.PI_CODING_AGENT_DIR = SANDBOX;
 const provider = await import(join(AI, "compat.mjs"));
-const { default: extension } = await import(BUILT);
+const { createJiti } = await import(join(dep("jiti"), "lib", "jiti.mjs"));
+const extension = await createJiti(import.meta.url, { fsCache: false, moduleCache: false }).import(BUILT, {
+	default: true,
+});
 
 // `getMarkdownTheme()` reads a module global that a real pi host initializes at
 // startup and throws without it. Imported through the same sandbox path as the
@@ -134,7 +146,9 @@ const BRANCH = [
 ];
 
 /** One extension instance plus the host surface it talks to. */
-function host({ mode = "tui", branch = BRANCH } = {}) {
+function host({ mode = "tui", branch = BRANCH, rows = 40 } = {}) {
+	/** Mutable, as a resize would make it. */
+	const tui = { requestRender() {}, terminal: { columns: 80, rows } };
 	const state = { handlers: new Map(), commands: new Map(), shortcuts: new Map(), renderers: new Map() };
 	const seen = { widgets: [], entries: [], notices: [] };
 
@@ -171,24 +185,25 @@ function host({ mode = "tui", branch = BRANCH } = {}) {
 	};
 
 	/** Last widget payload, rendered to lines. `null` once the slot is cleared. */
-	const widget = (width = 60) => {
+	const widget = (width = 80) => {
 		const last = seen.widgets[seen.widgets.length - 1];
 		if (!last || last.content === undefined) return null;
-		return last.content(undefined, THEME).render(width);
+		return last.content(tui, THEME).render(width);
 	};
 
 	return {
 		state,
 		seen,
 		ctx,
+		tui,
 		fire,
 		widget,
 		widgetText: (width) => (widget(width) ?? []).join("\n"),
 		/** The live widget component, for mouse dispatch. Rendered first: a
 		 *  Container only knows its children's heights once it has laid them out. */
-		component: (width = 60) => {
+		component: (width = 80) => {
 			const last = seen.widgets[seen.widgets.length - 1];
-			const built = last.content(undefined, THEME);
+			const built = last.content(tui, THEME);
 			built.render(width);
 			return built;
 		},
@@ -198,6 +213,19 @@ function host({ mode = "tui", branch = BRANCH } = {}) {
 		start: async () => {
 			await fire("session_start", { reason: "startup" });
 			seen.widgets.length = 0;
+		},
+		/** Start with the idle interval captured, so a test can run one tick by hand. */
+		startIdle: async () => {
+			const real = globalThis.setInterval;
+			let tick;
+			globalThis.setInterval = (fn) => ((tick = fn), { unref() {} });
+			try {
+				await fire("session_start", { reason: "startup" });
+			} finally {
+				globalThis.setInterval = real;
+			}
+			seen.widgets.length = 0;
+			return tick;
 		},
 		prompt: () => provider.calls[provider.calls.length - 1].request.messages[0].content[0].text,
 	};
@@ -232,6 +260,76 @@ const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const tests = [];
 const test = (name, fn) => tests.push([name, fn]);
+
+test("on a phone the folded line is three rows tall, and a tap on any of them opens it", async () => {
+	config({});
+	const h = host({ rows: 20 });
+	await h.start();
+	await h.command();
+	await h.command("hide");
+	const folded = h.widget();
+	assert.deepEqual([folded.length, folded[0].trim(), folded[2].trim()], [3, "", ""]);
+
+	h.component().handleMouse(click(2, { height: 3 }));
+	await settle();
+	assert.match(h.widgetText(), /Goals/, "a tap on the padding row below the text opened it");
+});
+
+test("on a phone a tap anywhere on the open card closes it; on a desktop only the header does", async () => {
+	config({});
+	const desk = host();
+	await desk.start();
+	await desk.command();
+	desk.component().handleMouse(click(3, { height: 8 }));
+	await settle();
+	assert.match(desk.widgetText(), /Goals/, "a desktop body click leaves it open");
+
+	const phone = host({ rows: 20 });
+	await phone.start();
+	await phone.command();
+	phone.component().handleMouse(click(3, { height: 8 }));
+	await settle();
+	assert.match(phone.widgetText(), /▸ Recap/, "a phone body tap folds it");
+});
+
+test("an idle recap folds to one line on a short pane, and opens as the pane grows", async () => {
+	config({ idleMinutes: 0 });
+	const h = host({ rows: 20 });
+	const tick = await h.startIdle();
+	tick();
+	await settle();
+	await settle();
+	const folded = h.widget(80);
+	assert.equal(folded.length, 3, "folded while the keyboard is up, padded to a finger-sized target");
+	assert.match(folded[1], /▸ Recap/);
+
+	h.tui.terminal.rows = 40;
+	assert.match(h.widgetText(80), /Goals/, "the same widget opens once there is room");
+});
+
+test("a recap you ask for opens even on a short pane", async () => {
+	config({});
+	const h = host({ rows: 20 });
+	await h.start();
+	await h.command();
+	assert.match(h.widgetText(80), /Goals/);
+});
+
+test("the shortcut toggles what a short pane is showing, then the choice sticks", async () => {
+	config({ idleMinutes: 0 });
+	const h = host({ rows: 20 });
+	const tick = await h.startIdle();
+	tick();
+	await settle();
+	await settle();
+	assert.equal(h.widget(80).length, 3);
+
+	await h.shortcut();
+	assert.match(h.widgetText(80), /Goals/, "the shortcut opens the folded card");
+	h.tui.terminal.rows = 40;
+	h.tui.terminal.rows = 20;
+	assert.match(h.widgetText(80), /Goals/, "and it stays open through a resize");
+});
 
 test("a generated recap opens as a widget above the editor", async () => {
 	config({});

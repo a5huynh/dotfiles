@@ -183,6 +183,25 @@ function formatThinking(level: string): string {
 	return level === "off" ? "off" : level;
 }
 
+const SHORT_THINKING: Record<string, string> = { minimal: "min", medium: "med" };
+
+/** `anthropic/claude-opus-5-5 · medium` → `opus-5-5 · med`, for when the full label would crowd out context and branch. */
+export function compactModelLabel(id: string | undefined, thinking: string): string {
+	const model = id ? id.replace(/^claude-/, "") : "no model";
+	return `${model} · ${SHORT_THINKING[thinking] ?? formatThinking(thinking)}`;
+}
+
+/**
+ * A phone-sized pane: narrow, or short (an on-screen keyboard takes half the rows). `PI_COMPACT=1|0`
+ * forces it either way. Duplicated in todo-md.ts and recap.ts; extensions do not import each other.
+ */
+export function isCompact(columns: number | undefined, rows: number | undefined): boolean {
+	const force = process.env.PI_COMPACT;
+	if (force === "1" || force === "on") return true;
+	if (force === "0" || force === "off") return false;
+	return (columns ?? Infinity) < 72 || (rows ?? Infinity) < 36;
+}
+
 function formatElapsed(ms: number): string {
 	const totalSeconds = Math.floor(ms / 1000);
 	if (totalSeconds < 60) return `${totalSeconds}s`;
@@ -432,7 +451,7 @@ export default function (pi: ExtensionAPI) {
 						: cache.state === "warm" && cache.expiresAt > Date.now()
 							? thm.fg("muted", ` cache ${formatRemaining(cache.expiresAt - Date.now())} `)
 							: thm.fg("warning", ` cache cold (${cache.state === "cold" ? cache.reason : "expired"}) `);
-					const bottomLeft = thm.fg("accent", ` ${model} · ${formatThinking(thinking)} `);
+					const fullLeft = thm.fg("accent", ` ${model} · ${formatThinking(thinking)} `);
 					const prColor =
 						pr?.state === "MERGED"
 							? "accent"
@@ -474,6 +493,13 @@ export default function (pi: ExtensionAPI) {
 						}
 						return `${head} `;
 					};
+					// The model label is the one thing that never drops, so on a narrow pane it would push out
+					// the pinned context and branch; shorten it rather than let fitBorder cut those.
+					const pinned = visibleWidth(renderRight(new Set(DROP_ORDER)));
+					const bottomLeft =
+						width - 5 - visibleWidth(fullLeft) < pinned
+							? thm.fg("accent", ` ${compactModelLabel(ctx.model?.id, thinking)} `)
+							: fullLeft;
 					const rightRoom = width - 2 - visibleWidth(bottomLeft) - 3;
 					const bottomRight = fitSegments(renderRight, DROP_ORDER, rightRoom);
 					const borderColor = (text: string) => this.borderColor(text);
@@ -487,6 +513,8 @@ export default function (pi: ExtensionAPI) {
 					const ghost = this.ghost();
 					if (ghost && content.length > 0) content[0] = this.withGhost(content[0], ghost, width);
 					const autocomplete = lines.slice(borderIndex + 1);
+					// The blank rows around the input are padding; on a phone they are two rows of transcript.
+					if (isCompact(width, activeTui?.terminal.rows)) return [top, ...content, bottom, ...autocomplete];
 					return [top, "", ...content, "", bottom, ...autocomplete];
 				} catch {
 					return lines;

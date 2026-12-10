@@ -78,10 +78,9 @@ const theme = {
 	strikethrough: (t) => `~${t}~`,
 };
 
-const tui = { requestRender() {}, terminal: { columns: 80 } };
-
-/** One extension instance plus the host surface it talks to. */
-function host({ cwd = PROJECT, sessionId = "sess-1", mode = "tui" } = {}) {
+/** One extension instance plus the host surface it talks to. `rows` is mutable, as a resize would be. */
+function host({ cwd = PROJECT, sessionId = "sess-1", mode = "tui", rows = 40 } = {}) {
+	const tui = { requestRender() {}, terminal: { columns: 80, rows } };
 	const state = {
 		widget: undefined,
 		overlay: undefined,
@@ -137,6 +136,11 @@ function host({ cwd = PROJECT, sessionId = "sess-1", mode = "tui" } = {}) {
 			const result = mounted?.handleMouse?.({ type: "click", button: "left", x: 0, y });
 			state.widget = mounted?.render(80);
 			return result;
+		},
+		/** Resize the terminal and re-render, the way the TUI does on SIGWINCH. */
+		resize: (rows) => {
+			tui.terminal.rows = rows;
+			state.widget = mounted?.render(80);
 		},
 		unmount: () => mounted?.dispose?.(),
 	};
@@ -491,6 +495,53 @@ test("agent_end picks up edits made outside the tool", async () => {
 
 	await h.state.handlers.get("agent_end")({}, h.ctx);
 	assert.match(lines(h.state.widget), /edited by hand…/);
+	h.unmount();
+});
+
+test("a short pane collapses the widget on its own, and grows it back", async () => {
+	const h = host({ rows: 20 });
+	await h.todo({ action: "add", text: "a\nb" });
+	assert.equal(h.state.widget.length, 3, "collapsed while the keyboard is up, padded to a finger-sized target");
+	assert.match(h.state.widget[1], /▸/);
+
+	h.resize(40);
+	assert.equal(h.state.widget.length, 3, "a taller pane gets the list back");
+	h.unmount();
+});
+
+test("an explicit toggle overrides the automatic collapse, in both directions", async () => {
+	const h = host({ rows: 20 });
+	await h.todo({ action: "add", text: "a\nb" });
+	await h.shortcut();
+	assert.equal(h.state.widget.length, 3, "the shortcut opens what was showing collapsed");
+	h.resize(40);
+	h.resize(20);
+	assert.equal(h.state.widget.length, 3, "and it stays open through a resize");
+	h.unmount();
+
+	const d = host({ rows: 40 });
+	await d.todo({ action: "add", text: "a\nb" });
+	d.click(0);
+	d.resize(20);
+	d.resize(40);
+	assert.equal(d.state.widget.length, 1, "a collapse chosen by hand survives growing the pane");
+	d.resize(20);
+	assert.equal(d.state.widget.length, 3, "and a resize re-pads it rather than serving the cached line");
+	d.unmount();
+});
+
+test("on a phone a tap on any of the folded rows opens the list, and one anywhere closes it", async () => {
+	const h = host({ rows: 20 });
+	await h.todo({ action: "add", text: "a\nb" });
+	assert.deepEqual(h.state.widget.map((l) => l.trim() === ""), [true, false, true]);
+
+	h.click(2);
+	assert.equal(h.state.widget.length, 3, "the padding row below the text opened it");
+	assert.match(h.state.widget[0], /todos/);
+
+	h.click(2);
+	assert.equal(h.state.widget.length, 3, "a tap on an item row closed it again");
+	assert.equal(h.state.widget[0].trim(), "");
 	h.unmount();
 });
 
