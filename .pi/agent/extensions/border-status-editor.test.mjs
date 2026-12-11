@@ -180,7 +180,7 @@ const OSC8_OPEN = "\x1b]8;;";
 const PR_URL = "https://github.com/a5huynh/dotfiles/pull/57";
 const GH_PR = JSON.stringify({ number: 57, state: "OPEN", isDraft: false, url: PR_URL });
 
-async function host({ porcelain = " M a\n M b\nA  c\n?? d\n", branch: entries = [], percent = 10, gh = GH_PR } = {}) {
+async function host({ porcelain = " M a\n M b\nA  c\n?? d\n", branch: entries = [], percent = 10, gh = GH_PR, model = MODEL, rows = 40 } = {}) {
 	const handlers = new Map();
 	const pi = {
 		on: (e, h) => handlers.set(e, [...(handlers.get(e) ?? []), h]),
@@ -196,14 +196,14 @@ async function host({ porcelain = " M a\n M b\nA  c\n?? d\n", branch: entries = 
 	let factory;
 	const ctx = {
 		cwd: `${process.env.HOME}/work/repo`,
-		model: { ...MODEL, contextWindow: 200_000 },
+		model: { ...model, contextWindow: 200_000 },
 		getContextUsage: () => ({ percent, tokens: percent * 2000, contextWindow: 200_000 }),
 		sessionManager: { getBranch: () => entries },
 		ui: { theme, setWorkingVisible() {}, setFooter() {}, setEditorComponent: (f) => (factory = f) },
 	};
 	for (const h of handlers.get("session_start")) h({}, ctx);
 	await new Promise((r) => setTimeout(r, 30));
-	const tui = { requestRender() {}, terminal: { rows: 40, columns: 200 } };
+	const tui = { requestRender() {}, terminal: { rows, columns: 200 } };
 	const edTheme = {
 		borderColor: (s) => s,
 		selectList: { selectedPrefix: (s) => s, selectedText: (s) => s, description: (s) => s, scrollInfo: (s) => s, noMatch: (s) => s },
@@ -262,7 +262,10 @@ await test("narrowing drops cwd, then counts, then PR; context and branch stay",
 	assert.match(at(160), /10%\/200k · ~\/work\/repo \(feat\/x \*2 \+1 \?1 #57\)/);
 	assert.match(at(66), /10%\/200k · \(feat\/x \*2 \+1 \?1 #57\)/);
 	assert.match(at(58), /10%\/200k · \(feat\/x #57\)/);
-	assert.match(at(52), /10%\/200k · \(feat\/x\)/);
+	// Here the full model label would crowd out the branch, so it shortens and the segments come back.
+	assert.match(at(52), /^─ x · high ─+ 10%\/200k · \(feat\/x \*2 \+1 \?1 #57\) ─$/);
+	assert.match(at(40), /10%\/200k · \(feat\/x #57\)/);
+	assert.match(at(36), /10%\/200k · \(feat\/x\)/);
 	shutdown();
 });
 
@@ -278,6 +281,51 @@ await test("top border: cache countdown while warm, reason once cold", async () 
 	h.shutdown();
 	h = await host({ branch: [] });
 	assert.doesNotMatch(h.editor.render(160)[0], /cache/);
+	h.shutdown();
+});
+
+await test("compactModelLabel drops the provider and claude- prefix and shortens the level", () => {
+	assert.equal(mod.compactModelLabel("claude-opus-5-5", "medium"), "opus-5-5 · med");
+	assert.equal(mod.compactModelLabel("claude-opus-5-5", "minimal"), "opus-5-5 · min");
+	assert.equal(mod.compactModelLabel("gpt-6", "xhigh"), "gpt-6 · xhigh");
+	assert.equal(mod.compactModelLabel(undefined, "off"), "no model · off");
+});
+
+await test("isCompact: narrow or short, and PI_COMPACT forces either way", () => {
+	assert.equal(mod.isCompact(200, 40), false);
+	assert.equal(mod.isCompact(45, 40), true);
+	assert.equal(mod.isCompact(64, 58), true, "an iPhone in portrait, keyboard down");
+	assert.equal(mod.isCompact(80, 40), false, "a desktop split");
+	assert.equal(mod.isCompact(200, 20), true);
+	assert.equal(mod.isCompact(undefined, undefined), false);
+	process.env.PI_COMPACT = "1";
+	assert.equal(mod.isCompact(200, 40), true);
+	process.env.PI_COMPACT = "0";
+	assert.equal(mod.isCompact(45, 20), false);
+	delete process.env.PI_COMPACT;
+});
+
+await test("a phone-width pane shortens the model label so context and branch still fit", async () => {
+	const { editor, shutdown } = await host({ model: { ...MODEL, id: "claude-opus-5-5" } });
+	const wide = strip(editor.render(160).at(-1));
+	assert.match(wide, /anthropic\/claude-opus-5-5 · high/);
+	const narrow = strip(editor.render(45).at(-1));
+	assert.match(narrow, / opus-5-5 · high .*10%\/200k · \(feat\/x\) ─$/, narrow);
+	shutdown();
+});
+
+await test("padding rows around the input go on a narrow or short pane", async () => {
+	let h = await host();
+	let lines = h.editor.render(160);
+	assert.equal(lines[1], "", "desktop keeps the top padding row");
+	assert.equal(lines.at(-2), "", "desktop keeps the bottom padding row");
+	const desktop = lines.length;
+	assert.equal(h.editor.render(50).length, desktop - 2, "narrow drops both");
+	h.shutdown();
+	h = await host({ rows: 20 });
+	lines = h.editor.render(160);
+	assert.equal(lines.length, desktop - 2, "short drops both");
+	assert.notEqual(lines[1], "");
 	h.shutdown();
 });
 

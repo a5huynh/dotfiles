@@ -173,7 +173,13 @@ let piRef: ExtensionAPI | null = null;
 let lastModel: ExtensionContext['model'] = undefined;
 /** The recap the widget is showing, if any. In-memory: a widget has no storage. */
 let latest: { summary: string; ts: number } | null = null;
-let widgetOpen = false;
+/**
+ * `null` is automatic: open, except folded to one line on a phone-sized pane, where the
+ * card would push the editor off a screen already halved by the keyboard.
+ */
+let widgetOpen: boolean | null = false;
+/** What the widget last rendered at, so a toggle flips what is actually showing. */
+let lastCompact = false;
 /**
  * Newest ctx handed to a handler. The idle timer must not use the ctx captured
  * at session_start — pi invalidates it on session replacement and every getter
@@ -381,6 +387,50 @@ function buildCard(summary: string, ts: number, theme: Theme, maxLines: number):
   return card;
 }
 
+/**
+ * A phone-sized pane: narrow, or short (an on-screen keyboard takes half the rows). `PI_COMPACT=1|0`
+ * forces it either way. Duplicated in border-status-editor.ts and todo-md.ts; extensions do not import
+ * each other.
+ */
+function isCompact(columns: number | undefined, rows: number | undefined): boolean {
+  const force = process.env.PI_COMPACT;
+  if (force === '1' || force === 'on') return true;
+  if (force === '0' || force === 'off') return false;
+  return (columns ?? Infinity) < 72 || (rows ?? Infinity) < 36;
+}
+
+/** Picks the card or the folded line per render, so a resize can fold it without a new widget. */
+class RecapWidget implements Component {
+  private shown: Component;
+
+  constructor(
+    private readonly card: Component,
+    private readonly line: Component,
+    private readonly tui: TUI,
+  ) {
+    this.shown = line;
+  }
+
+  render(width: number): string[] {
+    lastCompact = isCompact(width, this.tui?.terminal?.rows);
+    this.shown = widgetOpen ?? !lastCompact ? this.card : this.line;
+    const lines = this.shown.render(width);
+    // A blank row either side makes the folded line a target a finger can hit (~35pt
+    // on a phone, against one row's ~12pt); the rows are inside the widget, so tappable.
+    if (this.shown === this.line && lastCompact) return ['', ...lines, ''];
+    return [...lines];
+  }
+
+  handleMouse(event: Parameters<MouseRegion['handleMouse']>[0]): ReturnType<MouseRegion['handleMouse']> {
+    return (this.shown as MouseRegion).handleMouse?.(event);
+  }
+
+  invalidate(): void {
+    this.card.invalidate();
+    this.line.invalidate();
+  }
+}
+
 // A closed card collapses to this rather than disappearing: a widget holds the
 // only copy of the recap, so removing it outright would leave no sign one exists.
 class CollapsedCard implements Component {
@@ -395,7 +445,8 @@ class CollapsedCard implements Component {
 
 /**
  * Make a widget toggle on a left click. `rows: 'header'` limits the hit area to
- * the first line, which is the card's title rule.
+ * the first line, which is the card's title rule — except on a phone-sized pane,
+ * where one row is too small a target for a finger and the whole card closes it.
  *
  * The click is dispatched from inside the component `setWidgetOpen` immediately
  * replaces, so the state change is deferred one microtask rather than mutating
@@ -405,7 +456,7 @@ class CollapsedCard implements Component {
 function clickToToggle(child: Component, rows: 'header' | 'all'): Component {
   return new MouseRegion(child, (event) => {
     if (event.type !== 'click' || event.button !== 'left') return undefined;
-    if (rows === 'header' && event.y !== 0) return undefined;
+    if (rows === 'header' && event.y !== 0 && !lastCompact) return undefined;
     const live = ctxRef;
     if (!live) return undefined;
     queueMicrotask(() => {
@@ -426,13 +477,15 @@ function refreshWidget(ctx: ExtensionContext): void {
   }
 
   const { summary, ts } = latest;
-  const factory: (tui: TUI, theme: Theme) => Component = widgetOpen
-    ? (_tui, theme) => clickToToggle(buildCard(summary, ts, theme, MAX_WIDGET_LINES), 'header')
-    : (_tui, theme) =>
-        clickToToggle(
-          new CollapsedCard(theme.fg('dim', `▸ Recap · ${new Date(ts).toLocaleTimeString()} · ${TOGGLE_KEY} to open`)),
-          'all',
-        );
+  const factory = (tui: TUI, theme: Theme): Component =>
+    new RecapWidget(
+      clickToToggle(buildCard(summary, ts, theme, MAX_WIDGET_LINES), 'header'),
+      clickToToggle(
+        new CollapsedCard(theme.fg('dim', `▸ Recap · ${new Date(ts).toLocaleTimeString()} · ${TOGGLE_KEY} to open`)),
+        'all',
+      ),
+      tui,
+    );
 
   ctx.ui.setWidget(WIDGET_KEY, factory, { placement: 'aboveEditor' });
 }
@@ -440,7 +493,7 @@ function refreshWidget(ctx: ExtensionContext): void {
 /** Open, close, or flip the widget. Returns false when there is nothing to show. */
 function setWidgetOpen(ctx: ExtensionContext, next: boolean | 'toggle'): boolean {
   if (!latest) return false;
-  widgetOpen = next === 'toggle' ? !widgetOpen : next;
+  widgetOpen = next === 'toggle' ? !(widgetOpen ?? !lastCompact) : next;
   refreshWidget(ctx);
   return true;
 }
@@ -535,8 +588,9 @@ async function injectRecap(ctx: ExtensionContext, manual: boolean) {
   if (surface !== 'transcript') {
     latest = { summary, ts };
     // A fresh recap opens itself — an idle-fired card nobody can see is the
-    // whole feature failing quietly.
-    widgetOpen = true;
+    // whole feature failing quietly. One you asked for always opens; an idle
+    // one folds on a phone, where the folded line is still there to see.
+    widgetOpen = manual ? true : null;
     refreshWidget(ctx);
   }
 }

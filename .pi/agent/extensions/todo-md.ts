@@ -63,6 +63,18 @@ const LOCK_STALE_MS = 5_000;
 const LOCK_WAIT_MS = 2_000;
 const MAX_SESSION_ROWS = 20;
 
+/**
+ * A phone-sized pane: narrow, or short (an on-screen keyboard takes half the rows). `PI_COMPACT=1|0`
+ * forces it either way. Duplicated in border-status-editor.ts and recap.ts; extensions do not import
+ * each other.
+ */
+function isCompact(columns: number | undefined, rows: number | undefined): boolean {
+	const force = process.env.PI_COMPACT;
+	if (force === "1" || force === "on") return true;
+	if (force === "0" || force === "off") return false;
+	return (columns ?? Infinity) < 72 || (rows ?? Infinity) < 36;
+}
+
 // ---------------------------------------------------------------- model ----
 
 type Status = "pending" | "in_progress" | "completed";
@@ -508,11 +520,15 @@ class TodoWidget implements Component {
 	private timer: ReturnType<typeof setInterval> | undefined;
 	private cachedWidth?: number;
 	private cachedOpen?: boolean;
+	private cachedCompact?: boolean;
 	private cachedLines?: string[];
 	private readonly items: WidgetItem[];
 	private readonly counts: Counts;
 	/** Elapsed time and spinner move on their own, so caching is off while they do. */
 	private readonly animated: boolean;
+	private readonly rows: () => number | undefined;
+	/** Whether the last render was phone-sized; a click toggles what that render showed. */
+	private compact = false;
 
 	constructor(
 		items: WidgetItem[],
@@ -520,10 +536,11 @@ class TodoWidget implements Component {
 		private target: Target,
 		private theme: Theme,
 		tui: TUI,
-		/** Read at render time, so a toggle needs a re-render, not a new widget. */
-		private isOpen: () => boolean = () => true,
-		private onToggle: () => void = () => {},
+		/** Read at render time, so a toggle or a resize needs a re-render, not a new widget. */
+		private isOpen: (compact: boolean) => boolean = () => true,
+		private onToggle: (wasOpen: boolean) => void = () => {},
 	) {
+		this.rows = () => tui.terminal?.rows;
 		this.items = sortTodos(items, cfg.sortOrder);
 		this.counts = count(items);
 		this.animated = items.some((i) => i.status === "in_progress");
@@ -540,14 +557,23 @@ class TodoWidget implements Component {
 
 	handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
 		if (event.type !== "click" || event.button !== "left") return undefined;
-		if (this.isOpen() && event.y !== 0) return undefined;
-		this.onToggle();
+		const open = this.isOpen(this.compact);
+		// One row is too small a target for a finger, so on a phone the whole list closes it.
+		if (open && event.y !== 0 && !this.compact) return undefined;
+		this.onToggle(open);
 		return { handled: true, render: true };
 	}
 
 	render(width: number): string[] {
-		const open = this.isOpen();
-		if (!this.animated && this.cachedLines && this.cachedWidth === width && this.cachedOpen === open) {
+		this.compact = isCompact(width, this.rows());
+		const open = this.isOpen(this.compact);
+		if (
+			!this.animated &&
+			this.cachedLines &&
+			this.cachedWidth === width &&
+			this.cachedOpen === open &&
+			this.cachedCompact === this.compact
+		) {
 			return this.cachedLines;
 		}
 
@@ -566,8 +592,10 @@ class TodoWidget implements Component {
 				: "";
 			// The key goes before the task text would be cut, never after: a hint that
 			// truncates away is no hint.
-			const lines = [cut(`${th.fg("dim", "▸")} ${header} ${th.fg("dim", `· ${TOGGLE_KEY}`)}${current}`)];
-			return this.remember(width, open, lines);
+			const line = cut(`${th.fg("dim", "▸")} ${header} ${th.fg("dim", `· ${TOGGLE_KEY}`)}${current}`);
+			// A blank row either side makes it a target a finger can hit (~35pt on a phone, against
+			// one row's ~12pt); the rows belong to the widget, so they take the tap too.
+			return this.remember(width, open, this.compact ? ["", line, ""] : [line]);
 		}
 
 		const lines: string[] = [cut(header)];
@@ -617,6 +645,7 @@ class TodoWidget implements Component {
 		if (!this.animated) {
 			this.cachedWidth = width;
 			this.cachedOpen = open;
+			this.cachedCompact = this.compact;
 			this.cachedLines = lines;
 		}
 		return lines;
@@ -625,6 +654,7 @@ class TodoWidget implements Component {
 	invalidate(): void {
 		this.cachedWidth = undefined;
 		this.cachedOpen = undefined;
+		this.cachedCompact = undefined;
 		this.cachedLines = undefined;
 	}
 
@@ -780,8 +810,13 @@ const TodoParams = Type.Object({
 
 export default function (pi: ExtensionAPI) {
 	let widgetVisible = true;
-	/** Expanded list vs. one summary line; independent of `widgetVisible`. */
-	let widgetOpen = true;
+	/**
+	 * Expanded list vs. one summary line; independent of `widgetVisible`. `null` until the user
+	 * picks: open, except collapsed on a phone-sized pane, where the list would eat the screen.
+	 */
+	let widgetOpen: boolean | null = null;
+	/** What the widget last rendered at, so a shortcut toggles what is actually showing. */
+	let lastCompact = false;
 	const rootCache = new Map<string, string>();
 	/** When each in-progress item was first seen, keyed by `<file>\0<text>`. */
 	const progressStarts = new Map<string, number>();
@@ -852,9 +887,12 @@ export default function (pi: ExtensionAPI) {
 		}
 
 		const items = withStarts(file);
-		const isOpen = () => widgetOpen;
-		const onToggle = () => {
-			widgetOpen = !widgetOpen;
+		const isOpen = (compact: boolean) => {
+			lastCompact = compact;
+			return widgetOpen ?? !compact;
+		};
+		const onToggle = (wasOpen: boolean) => {
+			widgetOpen = !wasOpen;
 		};
 		ctx.ui.setWidget(WIDGET_KEY, (tui, theme) => new TodoWidget(items, config, target, theme, tui, isOpen, onToggle), {
 			placement: "aboveEditor",
@@ -990,7 +1028,7 @@ export default function (pi: ExtensionAPI) {
 
 	/** Collapse or expand; a widget hidden with `/todos hide` comes back expanded. */
 	const toggleWidget = async (ctx: ExtensionContext): Promise<void> => {
-		if (widgetVisible) widgetOpen = !widgetOpen;
+		if (widgetVisible) widgetOpen = !(widgetOpen ?? !lastCompact);
 		else widgetVisible = widgetOpen = true;
 		await refreshWidget(ctx);
 	};
