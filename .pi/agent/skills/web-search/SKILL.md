@@ -1,6 +1,6 @@
 ---
 name: web-search
-description: Search the web and extract page content. Use for quick lookups: finding a page, verifying a fact, or getting current information from the internet. For API references from docs.rs, the Rust std lib, man pages or MDN, use dev-docs; for a multi-source researched report, use deep-research.
+description: Search the web and extract page content. Use for quick lookups, such as finding a page, verifying a fact, or getting current information from the internet. For API references from docs.rs, the Rust std lib, man pages or MDN, use dev-docs; for a multi-source researched report, use deep-research.
 ---
 
 # Web Search

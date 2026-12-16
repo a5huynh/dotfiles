@@ -1,6 +1,6 @@
 ---
 name: hig
-description: Apple Human Interface Guidelines lookup and UI review for iOS, iPadOS, macOS, watchOS, tvOS, and visionOS. Reads live HIG pages (buttons, sheets, navigation, typography, color, accessibility, layout, SF Symbols, widgets, Liquid Glass…) and renders them as markdown, filtered to one platform. Use for design questions about Apple-platform UI: choosing a component or navigation pattern, checking touch targets / Dynamic Type / contrast / safe areas, reviewing a screen against the guidelines, or when the user asks what Apple's guidelines say. For SwiftUI or UIKit code practices and APIs, use swiftui-specialist or uikit-app-modernization.
+description: Apple Human Interface Guidelines lookup and UI review for iOS, iPadOS, macOS, watchOS, tvOS, and visionOS. Reads live HIG pages (buttons, sheets, navigation, typography, color, accessibility, layout, SF Symbols, widgets, Liquid Glass…) and renders them as markdown, filtered to one platform. Use for design questions about Apple-platform UI, such as choosing a component or navigation pattern, checking touch targets / Dynamic Type / contrast / safe areas, reviewing a screen against the guidelines, or when the user asks what Apple's guidelines say. For SwiftUI or UIKit code practices and APIs, use swiftui-specialist or uikit-app-modernization.
 ---
 
 # Apple Human Interface Guidelines
