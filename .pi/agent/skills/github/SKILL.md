@@ -1,6 +1,6 @@
 ---
 name: github
-description: Interact with GitHub using the gh CLI. Use for creating/reviewing PRs, managing issues, checking CI status, browsing repos, and other GitHub operations.
+description: Interact with GitHub using the gh CLI. Use for creating PRs, managing issues, checking CI status, browsing repos, and other GitHub operations. To review a PR's code, use review-pr.
 ---
 
 # GitHub
